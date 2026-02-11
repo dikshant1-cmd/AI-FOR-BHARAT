@@ -1,0 +1,381 @@
+# ===============================================================
+# 🏦 Tata Capital BFSI — Agentic Chatbot (Colab, Streamlit, Groq)
+# Master Agent + Worker Agents (Sales, Verify, Underwrite, Sanction)
+# Multilingual • Situational Awareness • Income Slip • PDF Letter
+# ===============================================================
+
+# 🔑 Put your keys here
+GROQ_API_KEY = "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"      # Get from: https://console.groq.com/keys
+NGROK_AUTH_TOKEN = "30YQmbDRbeWszg1nnn0boySFQ84_71zxYcvQfABpEmK7SChPF"  # Get from: https://dashboard.ngrok.com/get-started/your-authtoken
+
+# ---------------- Do not edit below this line ----------------
+import os, sys, time, subprocess, textwrap
+os.environ["GROQ_API_KEY"] = GROQ_API_KEY
+
+print("🔧 Installing libraries...")
+!pip -q install streamlit groq fpdf2 langdetect pyngrok pandas python-dateutil
+
+# ---------------- Write the Streamlit app ----------------
+APP = r'''
+from __future__ import annotations
+import os, time, json, re, base64, pandas as pd
+from dataclasses import dataclass
+from typing import Dict, Any, Optional, List
+import streamlit as st
+from groq import Groq
+from fpdf import FPDF
+from langdetect import detect
+
+# ===========================
+# 🎨 UI / Theme
+# ===========================
+st.set_page_config(page_title="Tata Capital Agentic Loan Assistant", page_icon="🏦", layout="wide")
+st.markdown("""
+<style>
+:root { --bg:#0b132b; --fg:#eef5ff; --card:#13243d; --accent:#4cc9f0; }
+html, body, .stApp { background: var(--bg); color: var(--fg); }
+.card{background:var(--card);border:1px solid #214062;border-radius:16px;padding:1rem}
+.stButton>button,.stDownloadButton>button{background:var(--accent);color:#001015;border:none;border-radius:12px;padding:.55rem 1rem;font-weight:600}
+hr{border-color:#2a4262}
+</style>
+""", unsafe_allow_html=True)
+
+st.title("🏦 Tata Capital • Agentic Personal Loan Assistant")
+st.caption("Master Agent orchestrating Sales, Verification, Underwriting, and Sanction Letter workers — multilingual & situationally aware.")
+
+# ===========================
+# 🧾 Synthetic CRM + Offer/Credit
+# ===========================
+@dataclass
+class Customer:
+    id: str
+    name: str
+    city: str
+    age: int
+    phone: str
+    credit: int          # mock credit score
+    pre_limit: int       # pre-approved limit (₹)
+    salary_hint: int     # rough monthly income (if known)
+
+CRM: Dict[str, Customer] = {
+    "CUST001": Customer("CUST001","Aarav Sharma","Mumbai",29,"+91-98XXXXXX10",748,300000,85000),
+    "CUST002": Customer("CUST002","Priya Nair","Bengaluru",32,"+91-98XXXXXX11",802,500000,120000),
+    "CUST003": Customer("CUST003","Rohan Verma","Delhi",41,"+91-98XXXXXX12",690,200000,65000),
+    "CUST004": Customer("CUST004","Sneha Patel","Ahmedabad",28,"+91-98XXXXXX13",775,400000,95000),
+    "CUST005": Customer("CUST005","Vikram Singh","Pune",35,"+91-98XXXXXX14",820,550000,110000),
+    "CUST006": Customer("CUST006","Ananya Das","Kolkata",26,"+91-98XXXXXX15",710,250000,72000),
+    "CUST007": Customer("CUST007","Karthik Reddy","Hyderabad",33,"+91-98XXXXXX16",755,350000,88000),
+    "CUST008": Customer("CUST008","Meera Iyer","Chennai",30,"+91-98XXXXXX17",790,420000,98000),
+    "CUST009": Customer("CUST009","Arjun Kapoor","Jaipur",38,"+91-98XXXXXX18",680,220000,75000),
+    "CUST010": Customer("CUST010","Divya Menon","Kochi",27,"+91-98XXXXXX19",765,320000,82000),
+}
+
+# ===========================
+# 🧠 Worker Agents (tools)
+# ===========================
+def sales_agent_summarize(intent: str, lang: str) -> str:
+    # light templated guidance; LLM will phrase finally
+    return f"[SALES_SUMMARY::{lang}] {intent}"
+
+def verification_agent(customer_id: str) -> Dict[str, Any]:
+    c = CRM.get(customer_id)
+    if not c:
+        return {"status":"failed","reason":"customer_not_found"}
+    return {"status":"success","kyc":{"name":c.name,"city":c.city,"phone":c.phone,"pre_limit":c.pre_limit,"credit":c.credit}}
+
+def calc_emi(principal: int, months: int, rate_pa: float=13.5) -> int:
+    r = rate_pa/1200.0
+    emi = principal*r*(1+r)**months/(((1+r)**months)-1)
+    return int(round(emi))
+
+def underwriting_agent(customer_id: str, amount: int, tenure: int, income_monthly: Optional[int]=None) -> Dict[str, Any]:
+    c = CRM.get(customer_id)
+    if not c: return {"status":"rejected","reason":"customer_not_found"}
+    score = c.credit
+    pre   = c.pre_limit
+    emi   = calc_emi(amount, tenure)
+    if amount <= pre:
+        return {"status":"approved","emi":emi,"roi":13.5,"note":"within_pre_approved"}
+    elif amount <= 2*pre:
+        if income_monthly is None or income_monthly <= 0:
+            return {"status":"needs_income","emi":emi,"note":"income_proof_required"}
+        if emi <= 0.5*income_monthly and score >= 700:
+            return {"status":"approved","emi":emi,"roi":13.5,"note":"income_ok"}
+        if score < 700:
+            return {"status":"rejected","reason":f"credit_score_{score}_below_700","emi":emi}
+        return {"status":"rejected","reason":"emi_over_50pct_income","emi":emi}
+    else:
+        return {"status":"rejected","reason":"over_2x_pre_approved","emi":emi}
+
+class SanctionPDF(FPDF):
+    def header(self):
+        self.set_font("Arial","B",13)
+        self.cell(0,8,"TATA CAPITAL LIMITED",ln=True,align="C")
+        self.set_font("Arial","",11)
+        self.cell(0,6,"Personal Loan Sanction Letter",ln=True,align="C")
+        self.ln(4)
+
+def sanction_letter(customer_id:str, amount:int, tenure:int, roi:float, emi:int) -> bytes:
+    c = CRM.get(customer_id)
+    if not c: return b""
+    pdf = SanctionPDF(); pdf.add_page(); pdf.set_font("Arial","",11)
+    text = f"""
+Date: {time.strftime("%d-%b-%Y")}
+
+Dear {c.name},
+
+Congratulations! 🎉 Your personal loan has been sanctioned.
+
+Sanctioned Amount: ₹{amount:,}
+Tenure: {tenure} months
+Interest Rate (p.a.): {roi:.2f}%
+Expected EMI: ₹{emi:,}
+
+Terms:
+• Subject to final document verification & signing.
+• EMI due by the 5th of each month.
+
+For Tata Capital Limited
+Authorized Signatory
+"""
+    pdf.multi_cell(0,7,text)
+    return pdf.output(dest="S").encode("latin-1")
+
+# ===========================
+# 🌐 Language UX helpers
+# ===========================
+def lang_label(auto_choice: str, last_user_text: str) -> str:
+    if auto_choice != "Auto": return auto_choice
+    try:
+        code = detect(last_user_text) if last_user_text else "en"
+        mapping = {"English":"en","हिंदी":"hi","বাংলা":"bn","தமிழ்":"ta","తెలుగు":"te","मराठी":"mr","ગુજરાતી":"gu","ਪੰਜਾਬੀ":"pa","اردو":"ur","ಕನ್ನಡ":"kn"}
+        for k,v in mapping.items():
+            if v == code: return k
+    except: pass
+    return "English"
+
+# ===========================
+# 🤖 Groq LLM setup
+# ===========================
+client = Groq(api_key=os.getenv("GROQ_API_KEY",""))
+
+PREFERRED_MODELS = [
+    "llama-3.2-90b-text-preview",
+    "llama-3.2-11b-text-preview",
+    "llama-3.1-8b-instant",
+    "gemma-2-27b-it"
+]
+def pick_model():
+    for m in PREFERRED_MODELS:
+        try:
+            client.chat.completions.create(model=m, messages=[{"role":"system","content":"ping"}], max_tokens=1)
+            return m
+        except Exception:
+            continue
+    return "llama-3.1-8b-instant"
+MODEL = pick_model()
+
+SYSTEM = """You are *Rahul*, Tata Capital's Master Agent for Personal Loans.
+You converse warmly, in the user's language, and orchestrate worker tools:
+- sales_agent_summarize: summarize intent/benefits
+- verification_agent: KYC from CRM
+- underwriting_agent: eligibility rules + EMI (needs income between 1x and 2x preapproved)
+- sanction_letter: generate PDF when approved
+Flow: greet → ID → verify → discuss amount/tenure → request income if needed → underwrite → approve/reject → (if approved) offer sanction letter → close chat politely.
+Always keep 2–4 sentences, empathetic, and persuasive. Never promise beyond policy.
+"""
+
+TOOLS = [
+    {"type":"function","function":{
+        "name":"verify_customer",
+        "description":"Verify customer details from CRM using customer_id (e.g., CUST002).",
+        "parameters":{"type":"object","properties":{"customer_id":{"type":"string"}},"required":["customer_id"]}
+    }},
+    {"type":"function","function":{
+        "name":"underwrite_loan",
+        "description":"Evaluate eligibility and compute EMI. Needs income when amount in (pre, 2*pre].",
+        "parameters":{"type":"object","properties":{
+            "customer_id":{"type":"string"},
+            "amount":{"type":"integer"},
+            "tenure":{"type":"integer"},
+            "income_monthly":{"type":["integer","null"]}
+        },"required":["customer_id","amount","tenure"]}
+    }},
+    {"type":"function","function":{
+        "name":"generate_sanction_letter",
+        "description":"Generate sanction letter PDF after approval.",
+        "parameters":{"type":"object","properties":{
+            "customer_id":{"type":"string"},
+            "amount":{"type":"integer"},
+            "tenure":{"type":"integer"},
+            "roi":{"type":"number"},
+            "emi":{"type":"integer"}
+        },"required":["customer_id","amount","tenure","roi","emi"]}
+    }},
+    {"type":"function","function":{
+        "name":"sales_agent",
+        "description":"Summarize customer's stated needs and value props (for persuasion).",
+        "parameters":{"type":"object","properties":{
+            "intent":{"type":"string"},
+            "lang":{"type":"string"}
+        },"required":["intent","lang"]}
+    }},
+]
+
+def exec_tool(name: str, args: dict) -> dict:
+    if name == "verify_customer":
+        return verification_agent(args["customer_id"])
+    elif name == "underwrite_loan":
+        return underwriting_agent(args["customer_id"], args["amount"], args["tenure"], args.get("income_monthly"))
+    elif name == "generate_sanction_letter":
+        b = sanction_letter(args["customer_id"], args["amount"], args["tenure"], args["roi"], args["emi"])
+        return {"status":"success","pdf_b64": base64.b64encode(b).decode(), "size": len(b)}
+    elif name == "sales_agent":
+        return {"summary": sales_agent_summarize(args["intent"], args.get("lang","en"))}
+    return {"error":"unknown_tool"}
+
+# ===========================
+# 🧠 Session State
+# ===========================
+if "messages" not in st.session_state: st.session_state.messages=[]
+if "ctx" not in st.session_state: st.session_state.ctx={}
+if "approved" not in st.session_state: st.session_state.approved = None
+
+# ===========================
+# 🔧 Sidebar (income + language)
+# ===========================
+with st.sidebar:
+    st.header("⚙️ Settings")
+    lang = st.selectbox("Language", ["Auto","English","हिंदी","বাংলা","தமிழ்","తెలుగు","मराठी","ગુજરાતી","ਪੰਜਾਬੀ","اردو","ಕನ್ನಡ"], index=0)
+    up = st.file_uploader("Upload income slip (CSV with 'net_salary')", type=["csv"])
+    if up:
+        try:
+            df = pd.read_csv(up)
+            if "net_salary" in df.columns and not df["net_salary"].empty:
+                income = int(df["net_salary"].iloc[-1])
+                st.session_state.ctx["income_monthly"] = income
+                st.success(f"✅ Detected income: ₹{income:,}")
+            else:
+                st.warning("No 'net_salary' column found.")
+        except Exception as e:
+            st.error(f"CSV parse error: {e}")
+    manual_income = st.number_input("Or enter monthly income (₹)", min_value=0, step=1000, value=int(st.session_state.ctx.get("income_monthly",0)))
+    if manual_income:
+        st.session_state.ctx["income_monthly"] = int(manual_income)
+    st.markdown("---")
+    st.caption(f"🧠 Model in use: **{MODEL}**")
+
+# ===========================
+# 💬 Chat UI
+# ===========================
+# show history
+for m in st.session_state.messages:
+    with st.chat_message(m["role"]):
+        st.markdown(m["content"])
+
+# user input
+user_text = st.chat_input("Ask about your personal loan…")
+if user_text:
+    st.session_state.messages.append({"role":"user","content": user_text})
+    with st.chat_message("user"): st.markdown(user_text)
+
+    # derive language
+    chosen_lang = lang_label(lang, user_text)
+
+    # heuristic context capture
+    ctx = st.session_state.ctx
+    if "CUST" in user_text.upper():
+        for tok in user_text.split():
+            if tok.upper().startswith("CUST"):
+                ctx["customer_id"] = tok.upper()
+    amt = re.search(r"₹?\s?([1-9]\d{4,7})", user_text.replace(",",""))
+    if amt: ctx["amount"] = int(amt.group(1))
+    ten = re.search(r"(\d{1,2})\s*(months|month|महीने|mahine)", user_text, re.I)
+    if ten: ctx["tenure"] = int(ten.group(1))
+    sal = re.search(r"(income|salary)\D+(\d{4,7})", user_text.replace(",",""), re.I)
+    if sal: ctx["income_monthly"] = int(sal.group(2))
+
+    # LLM call with tool use
+    base = [{"role":"system","content": SYSTEM + f"\n\n[CONTEXT] {json.dumps(ctx, ensure_ascii=False)}\n[LANG] {chosen_lang}"}]
+    history = base + st.session_state.messages
+
+    try:
+        first = client.chat.completions.create(
+            model=MODEL, messages=history, tools=TOOLS, tool_choice="auto", temperature=0.6, max_tokens=900
+        )
+        msg = first.choices[0].message
+        tool_calls = msg.tool_calls
+
+        if tool_calls:
+            tool_msgs=[]
+            for call in tool_calls:
+                name = call.function.name
+                args = json.loads(call.function.arguments or "{}")
+
+                # auto-fill missing from context
+                if name == "underwrite_loan":
+                    args.setdefault("customer_id", ctx.get("customer_id"))
+                    args.setdefault("amount", ctx.get("amount"))
+                    args.setdefault("tenure", ctx.get("tenure"))
+                    args.setdefault("income_monthly", ctx.get("income_monthly"))
+                if name == "verify_customer":
+                    args.setdefault("customer_id", ctx.get("customer_id"))
+                if name == "sales_agent":
+                    args.setdefault("lang", chosen_lang)
+
+                result = exec_tool(name, args)
+
+                # store useful results in context
+                if name == "verify_customer" and result.get("status") == "success":
+                    ctx.update(result["kyc"])
+                if name == "underwrite_loan":
+                    ctx["underwrite_last"] = result
+                    if result.get("status") == "approved":
+                        ctx["approved_pack"] = {"customer_id": ctx.get("customer_id"),
+                                                "amount": args.get("amount"),
+                                                "tenure": args.get("tenure"),
+                                                "roi": result.get("roi", 13.5),
+                                                "emi": result.get("emi")}
+                if name == "generate_sanction_letter" and result.get("status")=="success":
+                    blob = base64.b64decode(result["pdf_b64"])
+                    st.download_button("📄 Download Sanction Letter", data=blob, file_name="sanction_letter.pdf", mime="application/pdf")
+
+                tool_msgs.append({"role":"tool","tool_call_id":call.id,"name":name,"content":json.dumps(result)})
+
+            # follow-up LLM with tool outputs
+            final = client.chat.completions.create(
+                model=MODEL, messages=history+[msg]+tool_msgs, temperature=0.5, max_tokens=900
+            )
+            ans = final.choices[0].message.content
+        else:
+            ans = msg.content
+
+    except Exception as e:
+        ans = f"Sorry, I hit an error talking to the LLM: {e}"
+
+    with st.chat_message("assistant"):
+        st.markdown(ans)
+    st.session_state.messages.append({"role":"assistant","content": ans})
+
+# if approved, offer generate letter button
+pack = st.session_state.ctx.get("approved_pack")
+if pack:
+    st.markdown("—")
+    st.subheader("✅ Loan Approved — Generate Sanction Letter")
+    if st.button("Generate Letter"):
+        pdf_bytes = sanction_letter(pack["customer_id"], pack["amount"], pack["tenure"], pack["roi"], pack["emi"])
+        st.download_button("📄 Download Sanction Letter", data=pdf_bytes, file_name="sanction_letter.pdf", mime="application/pdf")
+'''
+
+open("app.py","w",encoding="utf-8").write(APP)
+print("✅ app.py written.")
+
+# ---------------- Launch via ngrok ----------------
+from pyngrok import ngrok
+ngrok.set_auth_token(NGROK_AUTH_TOKEN)
+ngrok.kill()
+public_url = ngrok.connect(8501)
+print("🌍 Public URL:", public_url.public_url)
+subprocess.Popen(["streamlit","run","app.py","--server.port","8501","--server.headless","true"])
+time.sleep(8)
+print("✅ Open:", public_url.public_url)
